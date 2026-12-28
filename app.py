@@ -4,6 +4,8 @@ import fitz  # pymupdf
 import docx
 import os
 import pathlib
+import re
+import unicodedata
 
 # ---------------------------------------------------------------------------
 # 페이지 설정
@@ -4222,40 +4224,135 @@ Indicators에 대한 이해를 돕기 위하여 휴먼아시아 기업과 인권
 """
 
 
-# ---------------------------------------------------------------------------
-# 텍스트 추출 함수
-# ---------------------------------------------------------------------------
-def extract_text(file_bytes, filename):
+def extract_pages(file_bytes, filename):
     """
     업로드된 파일(PDF 또는 DOCX)의 bytes와 파일명을 받아
-    전체 텍스트를 추출하여 하나의 문자열로 반환합니다.
+    [(페이지 번호, 텍스트), ...] 형태로 반환합니다.
+    페이지 번호는 PDF 파일 기준(첫 장 = 1)이며, 지면에 인쇄된 쪽 번호와 다를 수 있습니다.
+    DOCX는 파일 안에 페이지 정보가 없으므로 페이지 번호를 None으로 둡니다.
     """
     ext = pathlib.Path(filename).suffix.lower()
-    text = ""
 
     if ext == ".pdf":
         pdf_doc = fitz.open(stream=file_bytes, filetype="pdf")
-        for page in pdf_doc:
-            text += page.get_text()
-            text += "\n"
+        pages = [(i, page.get_text()) for i, page in enumerate(pdf_doc, start=1)]
         pdf_doc.close()
+        return pages
 
-    elif ext == ".docx":
+    if ext == ".docx":
         import io
         word_doc = docx.Document(io.BytesIO(file_bytes))
-        for paragraph in word_doc.paragraphs:
-            text += paragraph.text + "\n"
+        return [(None, "\n".join(p.text for p in word_doc.paragraphs))]
 
-    else:
-        raise ValueError(f"지원하지 않는 파일 형식입니다: {ext} (PDF 또는 DOCX만 지원됩니다)")
+    raise ValueError(f"지원하지 않는 파일 형식입니다: {ext} (PDF 또는 DOCX만 지원됩니다)")
 
-    return text
 
+# ---------------------------------------------------------------------------
+# 페이지 표시 및 검증
+#   documents = [(파일명, [(페이지 번호, 텍스트), ...]), ...]
+#   모델에는 [문서1 p.12] 형식의 표시를 주고, 결과에서는 (파일명, p.12)로 바꿔 보여줍니다.
+# ---------------------------------------------------------------------------
+TAG = r"\[문서\s*(\d+)(?:\s*p\.\s*(\d+)(?:\s*[-–~]\s*(\d+))?)?\]"
+QUOTE_WITH_TAGS = re.compile(r'["“]([^"“”]*)["”]((?:[ \t]*,?[ \t]*' + TAG + r")*)")
+EVIDENCE = re.compile(r"^[ \t>*\-]*증거[ *]*:.*?(?=^[ \t>*\-]*판정[ *]*:|\Z)", re.M | re.S)
+MATCH_THRESHOLD = 0.8  # 인용문의 80% 이상이 해당 페이지에서 확인되어야 일치로 간주
+
+
+def build_document_text(documents):
+    """페이지마다 위치 표시를 붙여 모델에 보낼 전체 텍스트를 만듭니다."""
+    parts = []
+    for d, (name, pages) in enumerate(documents, start=1):
+        parts.append(f"\n\n===== 문서{d}: {name} =====")
+        for number, text in pages:
+            tag = f"[문서{d}]" if number is None else f"[문서{d} p.{number}]"
+            parts.append(f"\n{tag}\n{text}")
+    return "\n".join(parts)
+
+
+def _ngrams(text, n):
+    # 줄바꿈, 띄어쓰기, 문장부호 차이는 무시하고 글자만 비교
+    chars = "".join(c for c in unicodedata.normalize("NFKC", text).lower() if c.isalnum())
+    return {chars[i:i + n] for i in range(len(chars) - n + 1)}
+
+
+def _format_location(documents, locations):
+    """[(문서 번호, 페이지), ...] -> '(p.12)' 또는 '(파일명, p.12)'"""
+    by_doc = {}
+    for d, number in sorted(set(locations), key=lambda x: (x[0], x[1] or 0)):
+        by_doc.setdefault(d, []).append(number)
+    labels = []
+    for d, numbers in by_doc.items():
+        page = "쪽 번호 없음(DOCX)" if numbers[0] is None else ", ".join(f"p.{n}" for n in numbers)
+        labels.append(page if len(documents) == 1 else f"{documents[d - 1][0]}, {page}")
+    return "(" + "; ".join(labels) + ")"
+
+
+def _parse_tags(documents, tag_text):
+    """모델이 적은 표시 중 실제로 존재하는 위치만 반환합니다."""
+    found = []
+    for d, first, last in re.findall(TAG, tag_text):
+        d = int(d)
+        if not 1 <= d <= len(documents):
+            continue
+        numbers = [number for number, _ in documents[d - 1][1]]
+        if numbers == [None]:
+            found.append((d, None))
+        elif first:
+            found += [(d, n) for n in numbers if int(first) <= n <= int(last or first)]
+    return found
+
+
+def add_page_numbers(area_result, documents):
+    """
+    증거의 각 인용문을 원문에서 직접 찾아 페이지 번호를 확정합니다.
+    모델이 페이지를 잘못 적었으면 바로잡고, 원문에서 찾지 못하면 '확인 필요'로 표시합니다.
+    """
+    index = {
+        n: [((d, number), _ngrams(text, n))
+            for d, (_, pages) in enumerate(documents, start=1) for number, text in pages]
+        for n in (4, 8)
+    }
+
+    def locate(quote, cited):
+        n = 8 if len(_ngrams(quote, 4)) >= 12 else 4
+        grams = _ngrams(quote, n)
+        if not grams:
+            return None
+        remaining, locations = set(grams), []
+        # 한 인용문이 여러 페이지에 걸칠 수 있으므로 최대 3개 페이지까지 합쳐서 확인
+        for _ in range(3):
+            # 여러 페이지에 같은 문구가 있으면 모델이 적은 페이지를 우선
+            place, page_grams = max(index[n], key=lambda p: (len(remaining & p[1]), p[0] in cited))
+            if len(remaining & page_grams) < 0.1 * len(grams):
+                break
+            locations.append(place)
+            remaining -= page_grams
+        return locations if len(remaining) <= (1 - MATCH_THRESHOLD) * len(grams) else None
+
+    def fix_quote(match):
+        quote, tags = match.group(1), match.group(2)
+        cited = _parse_tags(documents, tags)
+        if len(_ngrams(quote, 4)) < 3:  # 너무 짧아 위치를 특정할 수 없는 인용
+            return match.group(0)
+        locations = locate(quote, cited)
+        if locations:
+            return f'"{quote}" {_format_location(documents, locations)}'
+        if cited:
+            return f'"{quote}" {_format_location(documents, cited)[:-1]}, 원문 불일치: 확인 필요)'
+        return f'"{quote}" (페이지 확인 필요)'
+
+    def leftover_tag(match):
+        cited = _parse_tags(documents, match.group(0))
+        return _format_location(documents, cited) if cited else "(페이지 확인 필요)"
+
+    result = EVIDENCE.sub(lambda m: QUOTE_WITH_TAGS.sub(fix_quote, m.group(0)), area_result)
+    return re.sub(TAG, leftover_tag, result)
 
 # ---------------------------------------------------------------------------
 # 평가 함수
 # ---------------------------------------------------------------------------
-def run_assessment(all_text):
+def run_assessment(documents):
+    all_text = build_document_text(documents)
     areas = [
         ("A. 정책 약속 (A01, A02, A08)", "A01, A02, A08 지표의 모든 세부요소"),
         ("C. 기업 문화 및 관리 시스템 내 인권 존중의 내재화 (C01)", "C01 지표의 모든 세부요소"),
@@ -4278,7 +4375,7 @@ def run_assessment(all_text):
 다음 형식으로 출력하세요:
 ---
 기준: [세부기준 원문]
-증거: [공시 문서 인용 또는 '관련 내용 없음']
+증거: ["공시 문서 인용" [문서1 p.12] 또는 '관련 내용 없음']
 판정: 충족 / 미충족
 근거: [가이드라인 요건 기준 설명]
 ---"""
@@ -4298,7 +4395,7 @@ def run_assessment(all_text):
             messages=[{"role": "user", "content": user_message}]
         )
 
-        area_result = response.content[0].text
+        area_result = add_page_numbers(response.content[0].text, documents)
         all_results.append(f"## {area_name}\n\n{area_result}")
 
         # 소계 파싱
@@ -4357,13 +4454,12 @@ if st.button("평가 시작"):
     else:
         try:
             with st.spinner("평가 중입니다... 잠시 기다려 주세요"):
-                combined_text = ""
+                documents = []
                 for uploaded_file in uploaded_files:
                     file_bytes = uploaded_file.read()
-                    combined_text += f"\n\n===== 파일: {uploaded_file.name} =====\n\n"
-                    combined_text += extract_text(file_bytes, uploaded_file.name)
+                    documents.append((uploaded_file.name, extract_pages(file_bytes, uploaded_file.name)))
 
-                result_text = run_assessment(combined_text)
+                result_text = run_assessment(documents)
 
             st.text_area("평가 결과", value=result_text, height=600)
 
