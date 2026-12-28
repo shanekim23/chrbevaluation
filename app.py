@@ -4222,7 +4222,10 @@ Indicators에 대한 이해를 돕기 위하여 휴먼아시아 기업과 인권
     설명이 별도로 기재되어 있다면 감점 사유가 되지 않을 수 있습니다.
 
 """
-
+# 모범 사례(다른 회사 문구)를 뺀 평가용 가이드라인
+EVAL_GUIDELINE = re.sub(
+    r"\*\*모범 ?사례:\*\*.*?(?=^\+-+\+-+\+-+\+\n\| 요소 코드|^ *-+ -+ -+\n *요소 코드|^ *요소 코드 +내용|^\*\*[A-Z] 영역|^\*\*[A-Z]\d\d|^\*\*[A-Z0-9IVX]+\.)",
+    "", CHRB_GUIDELINE, flags=re.M | re.S)
 
 def extract_pages(file_bytes, filename):
     """
@@ -4368,15 +4371,19 @@ def run_assessment(documents):
         instructions = f"""반드시 {area_scope}를 빠짐없이 평가하세요. 중간에 멈추지 말고 해당 영역의 모든 요소를 완료하세요.
 
 아래는 평가 대상 기업의 공시 문서입니다. {area_name} 영역의 모든 세부기준에 대해 순서대로 다음을 수행하세요:
-1. 공시 문서에서 해당 기준과 관련된 문단을 찾아 큰따옴표로 인용하고, 각 인용문 바로 뒤에 해당 문단이 있는 위치를 표시하세요. 인용문의 단어와 문장부호는 바꾸지 말되, 추출 과정에서 띄어쓰기가 빠진 부분은 한국어 맞춤법에 맞게 띄어 쓰세요. 위치는 공시 문서에서 그 문단 위쪽에 가장 가까이 있는 [문서N p.N] 표시를 그대로 옮겨 적으세요. 문서에 인쇄된 쪽 번호는 사용하지 마세요
-2. 가이드라인의 충족 요건과 대조하여 충족/미충족을 판정하세요
+1. 공시 문서에서 해당 기준과 관련된 문단을 찾아 큰따옴표로 인용하세요
+   - 붙어 있는 단어는 띄어쓰기만 바로잡고, 그 외 글자는 바꾸지 마세요
+   - 인용문 안의 큰따옴표는 작은따옴표로 바꾸세요
+   - 인용문 바로 뒤에 해당 페이지의 [문서N p.N] 표시를 그대로 붙이세요
+   - 가이드라인에 나오는 문구나 다른 회사의 사례는 절대 인용하지 마세요
+2. 가이드라인의 충족 요건과 대조하여 충족 또는 미충족 중 하나로만 판정하세요 ("부분 충족" 금지)
 3. 판정 근거를 1-2문장으로 명시하세요
 
-다음 형식으로 출력하세요:
+다음 형식으로 출력하세요. 굵은 글씨(**)는 쓰지 말고, 요소마다 판정은 한 번만 적으세요:
 ---
-기준: [세부기준 원문]
+기준: [요소 코드(예: A01.A)] — [세부기준 원문]
 증거: ["공시 문서 인용" [문서1 p.12] 또는 '관련 내용 없음']
-판정: 충족 / 미충족
+판정: [충족 또는 미충족]
 근거: [가이드라인 요건 기준 설명]
 ---"""
 
@@ -4388,7 +4395,7 @@ def run_assessment(documents):
             system=[
                 {
                     "type": "text",
-                    "text": CHRB_GUIDELINE,
+                    "text": EVAL_GUIDELINE,
                     "cache_control": {"type": "ephemeral"}
                 }
             ],
@@ -4401,8 +4408,10 @@ def run_assessment(documents):
         # 소계 파싱
         import re
         # 모델의 자체 집계 대신 실제 판정 라인을 직접 카운트
-        met_count = len(re.findall(r'판정:\s*충족(?!\s*/\s*미충족)', area_result))
-        unmet_count = len(re.findall(r'판정:\s*미충족', area_result))
+        lines = re.findall(r'^[ \t>*\-]*판정[ *]*:(.*)$', area_result, flags=re.M)
+        verdicts = [v[-1] for v in (re.findall(r'미충족|충족', line) for line in lines) if v]
+        met_count = verdicts.count("충족")
+        unmet_count = verdicts.count("미충족")
         total_met += met_count
         total_unmet += unmet_count
 
