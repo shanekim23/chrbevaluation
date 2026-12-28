@@ -4385,6 +4385,7 @@ def run_assessment(documents):
         response = client.messages.create(
             model="claude-sonnet-4-6",
             max_tokens=16000,
+            temperature = 0,
             system=[
                 {
                     "type": "text",
